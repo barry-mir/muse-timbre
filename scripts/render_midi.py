@@ -38,39 +38,8 @@ warnings.filterwarnings("ignore")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 logger = logging.getLogger("render")
 
-SR = 44100
-MIN_NOTES = 10
-MIN_DURATION = 3.0
-CLIP_DURATION = 10.0            # seconds kept per rendering
-
-GM_CLASSES = {
-    range(0, 8): "piano",
-    range(8, 16): "chromatic_percussion",
-    range(16, 24): "organ",
-    range(24, 32): "guitar",
-    range(32, 40): "bass",
-    range(40, 48): "strings",
-    range(48, 56): "ensemble",
-    range(56, 64): "brass",
-    range(64, 72): "reed",
-    range(72, 80): "pipe",
-    range(80, 88): "synth_lead",
-    range(88, 96): "synth_pad",
-    range(96, 104): "synth_fx",
-    range(104, 112): "ethnic",
-    range(112, 120): "percussive",
-    range(120, 128): "sfx",
-}
-
-# Programs each track is additionally re-rendered as, covering the major families.
-CROSS_INSTRUMENT_PROGRAMS = [0, 25, 40, 56, 73, 65, 48, 19, 4, 30]
-
-
-def get_gm_class(program):
-    for r, name in GM_CLASSES.items():
-        if program in r:
-            return name
-    return "unknown"
+from musetimbre.render import (CLIP_DURATION, CROSS_INSTRUMENT_PROGRAMS, MIN_DURATION,
+                               MIN_NOTES, SR, get_gm_class)
 
 
 def render_one_midi(job):

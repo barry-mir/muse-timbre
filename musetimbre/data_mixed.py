@@ -12,7 +12,7 @@ import torch
 from torch.utils.data import ConcatDataset, DataLoader, Sampler
 
 from musetimbre.data import RealAudioDataset
-from musetimbre.data_rendered import RenderedStemDataset
+from musetimbre.data_rendered import OnTheFlyRenderedDataset, RenderedStemDataset
 
 
 class MixedWeightedSampler(Sampler):
@@ -46,8 +46,11 @@ class MixedWeightedSampler(Sampler):
 
 def build_mixed_dataloader(batch_size=2, num_workers=4, distributed=False, rank=0,
                            world_size=1, ref_mode="headtail", mix_ratio=0.5, seed=0,
-                           stems_dir=None, audio_dirs=None, exclude_sources=()):
-    rendered = RenderedStemDataset(stems_dir)
+                           stems_dir=None, audio_dirs=None, exclude_sources=(),
+                           render_on_the_fly=False):
+    # Either read the pre-rendered corpus, or synthesise the same kind of clip from the
+    # MIDI corpus inside the workers (no rendered files on disk).
+    rendered = OnTheFlyRenderedDataset() if render_on_the_fly else RenderedStemDataset(stems_dir)
     # Rendered clips are a single take, so head/tail is already the cleanest pairing:
     # identical timbre, different notes. diffclip only helps for real recordings.
     real = RealAudioDataset(audio_dirs, ref_mode=ref_mode, exclude_sources=exclude_sources)

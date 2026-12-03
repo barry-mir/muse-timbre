@@ -17,6 +17,14 @@ Two GPUs (the configuration the released weights were trained with: batch 2 per 
 x 2 GPUs x 4 accumulation steps = effective batch 16, 250k steps)::
 
     torchrun --nproc_per_node=2 -m musetimbre.train --distributed
+
+``step`` counts micro-batches, so one GPU with ``--batch-size 4 --grad-accum 4`` sees
+the same samples per step, the same number of optimizer updates and the same LR
+schedule as that two-GPU setup.
+
+A run resumes by itself from ``<run dir>/checkpoints/checkpoint_latest.pt``.  On
+SIGUSR1 (sent by Slurm before the wall time) it saves at the next optimizer-step
+boundary and exits 0; when training finishes it writes ``<run dir>/DONE``.
 """
 
 import os
@@ -31,6 +39,9 @@ import argparse
 import json
 import logging
 import math
+import random
+import signal
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -52,7 +63,8 @@ DEFAULT_CFG = {
     "total_steps": 250000,
     "batch_size": 2,        # per GPU
     "grad_accum": 4,
-    "save_every": 5000,
+    "save_every": 5000,     # checkpoint_latest.pt (model + optimizer)
+    "keep_every": 25000,    # checkpoint_<step>.pt (model only, kept)
     "log_every": 50,
 }
 
@@ -109,7 +121,22 @@ def build_argparser():
     parser.add_argument("--grad-accum", type=int, default=None,
                         help="override gradient accumulation steps")
     parser.add_argument("--num-workers", type=int, default=4, help="dataloader workers per rank")
+    parser.add_argument("--run-dir", default=None,
+                        help="full run directory (default: <paths.run_dir>/<name>)")
+    parser.add_argument("--freeze-timbre-encoder", action="store_true",
+                        help="keep the pretrained CLAP encoder fixed (ablation)")
+    parser.add_argument("--render-on-the-fly", action="store_true",
+                        help="synthesise the rendered corpus from render.midi_dir inside the "
+                             "dataloader instead of reading data.rendered_stems_dir")
+    parser.add_argument("--seed", type=int, default=0)
     return parser
+
+
+def seed_everything(seed):
+    random.seed(seed)
+    torch.manual_seed(seed)
+    import numpy as np
+    np.random.seed(seed % (2 ** 32))
 
 
 def main():
@@ -133,8 +160,9 @@ def main():
         device = torch.device(args.device)
     is_main = rank == 0
 
+    seed_everything(args.seed + rank)
     run_name = args.name or f"musetimbre_{datetime.now().strftime('%m%d_%H%M')}"
-    run_dir = Path(conf.paths.run_dir) / run_name
+    run_dir = Path(args.run_dir) if args.run_dir else Path(conf.paths.run_dir) / run_name
     ckpt_dir = run_dir / "checkpoints"
     log_dir = run_dir / "logs"
 
@@ -157,6 +185,8 @@ def main():
         logger.info("Loading the timbre encoder...")
     from musetimbre.model import TimbreControlModel, load_clap_timbre_encoder
     timbre_enc = load_clap_timbre_encoder(conf.paths.clap_checkpoint, device=device)
+    if args.freeze_timbre_encoder:
+        timbre_enc.freeze()
 
     model = TimbreControlModel(sa3_model, timbre_enc, device=device).to(device)
 
@@ -166,10 +196,11 @@ def main():
             continue
         (encoder_params if "timbre_encoder" in name else adapter_params).append(p)
 
-    optimizer = torch.optim.AdamW([
-        {"params": adapter_params, "lr": cfg["lr"]},
-        {"params": encoder_params, "lr": cfg["lr_timbre_encoder"]},
-    ], weight_decay=cfg["weight_decay"])
+    groups = [{"params": adapter_params, "lr": cfg["lr"], "name": "adapters"}]
+    if encoder_params:
+        groups.append({"params": encoder_params, "lr": cfg["lr_timbre_encoder"],
+                       "name": "timbre_encoder"})
+    optimizer = torch.optim.AdamW(groups, weight_decay=cfg["weight_decay"])
 
     if is_main:
         logger.info(f"Trainable params: {sum(p.numel() for p in adapter_params) + sum(p.numel() for p in encoder_params):,} "
@@ -189,7 +220,8 @@ def main():
         batch_size=cfg["batch_size"], num_workers=args.num_workers,
         distributed=args.distributed, rank=rank, world_size=world_size,
         ref_mode=args.ref_mode, mix_ratio=args.mix_ratio,
-        exclude_sources=args.exclude_sources,
+        exclude_sources=args.exclude_sources, render_on_the_fly=args.render_on_the_fly,
+        seed=args.seed,
     )
 
     # Neutral text condition, computed once and reused for every step.
@@ -208,6 +240,9 @@ def main():
                             for k, v in base_cond_inputs.items()}
 
     step = 0
+    latest = ckpt_dir / "checkpoint_latest.pt"
+    if args.resume is None and latest.exists():
+        args.resume = str(latest)
     if args.resume:
         # Load onto the CPU first: mapping straight to the GPU would copy the whole
         # checkpoint on top of the already-resident model and can exhaust VRAM.
@@ -225,8 +260,37 @@ def main():
             if is_main:
                 logger.info("Optimizer state did not match; starting a fresh optimizer")
         step = ckpt.get("step", 0)
+        del ckpt
+        # Continue the data stream with fresh draws instead of replaying the first ones.
+        seed_everything(args.seed + rank + 7919 * step)
+        if hasattr(dataloader.sampler, "set_epoch"):
+            dataloader.sampler.set_epoch(step)
         if is_main:
             logger.info(f"Resumed from step {step}")
+
+    stop = {"flag": False}
+
+    def on_usr1(*_):
+        stop["flag"] = True
+        logger.info("SIGUSR1: will save and exit at the next optimizer step")
+    signal.signal(signal.SIGUSR1, on_usr1)
+
+    def save(step, keep):
+        # Save only the trainable tensors. The frozen backbone is byte-identical to
+        # the pretrained weights every run reloads, so storing it would add ~9 GB
+        # per checkpoint for nothing; resume and inference both load with
+        # strict=False and leave those keys at their pretrained values.
+        trainable_keys = {n for n, p in raw_model.named_parameters() if p.requires_grad}
+        model_sd = {k: v for k, v in raw_model.state_dict().items() if k in trainable_keys}
+        if keep:
+            torch.save({"step": step, "model": model_sd, "config": cfg,
+                        "frozen_timbre_encoder": args.freeze_timbre_encoder},
+                       ckpt_dir / f"checkpoint_{step:06d}.pt")
+        tmp = ckpt_dir / "checkpoint_latest.pt.tmp"
+        torch.save({"step": step, "model": model_sd, "optimizer": optimizer.state_dict(),
+                    "config": cfg, "frozen_timbre_encoder": args.freeze_timbre_encoder}, tmp)
+        tmp.replace(ckpt_dir / "checkpoint_latest.pt")
+        logger.info(f"Saved step {step} ({len(model_sd)} trainable tensors)")
 
     if is_main:
         logger.info(f"Training: {step} -> {cfg['total_steps']} steps, "
@@ -299,7 +363,7 @@ def main():
             lr = get_lr(step, cfg["warmup_steps"], cfg["total_steps"], cfg["lr"])
             for pg in optimizer.param_groups:
                 pg["lr"] = (lr * (cfg["lr_timbre_encoder"] / cfg["lr"])
-                            if pg is optimizer.param_groups[-1] else lr)
+                            if pg.get("name") == "timbre_encoder" else lr)
 
             optimizer.step()
             optimizer.zero_grad()
@@ -325,23 +389,19 @@ def main():
                 for k, v in gn.items():
                     writer.add_scalar(f"grad/{k}", v, step)
 
-        if is_main and step % cfg["save_every"] == 0:
-            # Save only the trainable tensors. The frozen backbone is byte-identical to
-            # the pretrained weights every run reloads, so storing it would add ~9 GB
-            # per checkpoint for nothing; resume and inference both load with
-            # strict=False and leave those keys at their pretrained values.
-            trainable_keys = {n for n, p in raw_model.named_parameters() if p.requires_grad}
-            model_sd = {k: v for k, v in raw_model.state_dict().items() if k in trainable_keys}
-            torch.save({"step": step, "model": model_sd,
-                        "optimizer": optimizer.state_dict(), "config": cfg},
-                       ckpt_dir / f"checkpoint_{step:06d}.pt")
-            torch.save({"step": step, "model": model_sd,
-                        "optimizer": optimizer.state_dict(), "config": cfg},
-                       ckpt_dir / "checkpoint_latest.pt")
-            logger.info(f"Saved step {step} ({len(model_sd)} trainable tensors)")
+        if is_main and (step % cfg["save_every"] == 0 or step == cfg["total_steps"]):
+            save(step, keep=(step % cfg["keep_every"] == 0 or step == cfg["total_steps"]))
+        if stop["flag"] and step % cfg["grad_accum"] == 0:
+            if is_main and step % cfg["save_every"] != 0:
+                save(step, keep=False)
+            if args.distributed:
+                dist.barrier()
+                dist.destroy_process_group()
+            sys.exit(0)
 
     if is_main:
         logger.info("Done.")
+        (run_dir / "DONE").touch()
         if writer:
             writer.close()
     if args.distributed:

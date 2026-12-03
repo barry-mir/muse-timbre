@@ -39,7 +39,7 @@ def rendered_jobs(cfg):
 def real_jobs(cfg):
     from musetimbre.data import scan_real_audio
     samples = scan_real_audio(cfg.data.real_audio_dirs, cfg.data.audio_extensions,
-                              cfg.data.scan_cache_dir)
+                              cfg.data.scan_cache_dir, drop_categories=cfg.data.drop_categories)
     return [(Path(s["path"]),
              real_cache_path(s["stem_key"], s["window_idx"], cfg.data.bp_cache_real),
              s["window_idx"] * WINDOW_SEC)

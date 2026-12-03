@@ -190,12 +190,25 @@ class CLAPTimbreEncoder(nn.Module):
             if n.startswith("text_"):
                 p.requires_grad_(False)
         self.output_dim = 512
+        self.frozen = False
+
+    def freeze(self):
+        """Keep the pretrained encoder fixed: no gradients, and eval mode for good."""
+        self.frozen = True
+        self.requires_grad_(False)
+        return self.eval()
+
+    def train(self, mode=True):
+        # A frozen encoder stays in eval mode even when the parent model is trained,
+        # so dropout and normalisation statistics match the pretrained CLAP.
+        return super().train(mode and not self.frozen)
 
     def forward_cls(self, wav_44k):
-        """wav_44k: (B, T) at 44.1 kHz -> (B, 512), differentiable."""
+        """wav_44k: (B, T) at 44.1 kHz -> (B, 512), differentiable unless frozen."""
         import torchaudio
-        w48 = torchaudio.functional.resample(wav_44k, 44100, 48000)
-        return self.clap.get_audio_embedding_from_data(x=w48, use_tensor=True)
+        with torch.set_grad_enabled(torch.is_grad_enabled() and not self.frozen):
+            w48 = torchaudio.functional.resample(wav_44k, 44100, 48000)
+            return self.clap.get_audio_embedding_from_data(x=w48, use_tensor=True)
 
 
 def load_clap_timbre_encoder(ckpt=None, device="cuda"):
