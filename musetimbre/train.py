@@ -125,9 +125,10 @@ def build_argparser():
                         help="full run directory (default: <paths.run_dir>/<name>)")
     parser.add_argument("--freeze-timbre-encoder", action="store_true",
                         help="keep the pretrained CLAP encoder fixed (ablation)")
-    parser.add_argument("--render-on-the-fly", action="store_true",
-                        help="synthesise the rendered corpus from render.midi_dir inside the "
-                             "dataloader instead of reading data.rendered_stems_dir")
+    parser.add_argument("--render-recipe", default=None,
+                        help="re-synthesise the rendered corpus from this recipe (JSON rows "
+                             "[midi_md5, track_idx, program, soundfont]) inside the dataloader "
+                             "instead of reading data.rendered_stems_dir")
     parser.add_argument("--seed", type=int, default=0)
     return parser
 
@@ -220,7 +221,7 @@ def main():
         batch_size=cfg["batch_size"], num_workers=args.num_workers,
         distributed=args.distributed, rank=rank, world_size=world_size,
         ref_mode=args.ref_mode, mix_ratio=args.mix_ratio,
-        exclude_sources=args.exclude_sources, render_on_the_fly=args.render_on_the_fly,
+        exclude_sources=args.exclude_sources, render_recipe=args.render_recipe,
         seed=args.seed,
     )
 

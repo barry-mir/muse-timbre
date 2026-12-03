@@ -25,7 +25,7 @@ from torch.utils.data import DataLoader, Dataset, DistributedSampler
 from musetimbre.config import get_config
 from musetimbre.pitch.bp_extract import LATENT_FPS, rendered_cache_path
 from musetimbre import render
-from musetimbre.pitch.pianoroll import binarize_posteriorgram, midi_to_pianoroll_176
+from musetimbre.pitch.pianoroll import binarize_posteriorgram
 
 SR = 44100
 CLIP_SEC = 5.0
@@ -192,127 +192,66 @@ def make_pair(full, load_roll):
     }
 
 
-def _scan_midi(path):
-    """Eligible tracks of one MIDI file: [(track_idx, program), ...]."""
-    import pretty_midi
-    try:
-        pm = pretty_midi.PrettyMIDI(str(path))
-    except Exception:
-        return []
-    out = []
-    for i, inst in enumerate(pm.instruments):
-        if not render.track_is_eligible(inst):
-            continue
-        if render.get_gm_class(inst.program) in render.DROP_CLASSES:
-            continue
-        span = max(n.end for n in inst.notes) - min(n.start for n in inst.notes)
-        if span < 2 * CLIP_SEC:          # the loader needs a full 10 s window
-            continue
-        out.append((i, inst.program))
-    return out
-
-
 class OnTheFlyRenderedDataset(Dataset):
-    """Rendered-MIDI corpus synthesised inside the dataloader instead of read from disk.
+    """The rendered corpus, re-synthesised inside the dataloader from its recipe.
 
-    Indexes every eligible track of every MIDI file under ``midi_dir``; each item draws
-    a (program, SoundFont) combo the way ``scripts/render_midi.py`` does, renders the
-    track's loudest 10 s window with fluidsynth and returns the same head/tail pair as
-    :class:`RenderedStemDataset`, with the exact roll taken from the MIDI.
+    The recipe is a JSON list of ``[midi_md5, track_idx, program, soundfont]`` rows, one
+    per rendering of the original corpus.  Each item renders that track through
+    :func:`musetimbre.render.render_track` -- the same code path that wrote the corpus --
+    so the clip and its roll match the stored wav, without storing ~1M files.
     """
 
-    def __init__(self, midi_dir=None, sf_paths=None, scan_cache_dir=None, n_soundfonts=3):
+    def __init__(self, recipe, midi_dir=None, soundfont_dir=None):
         cfg = get_config()
         self.midi_dir = Path(midi_dir or cfg.render.midi_dir)
-        self.sf_paths = [str(p) for p in (sf_paths or cfg.soundfont_paths) if Path(p).exists()]
-        if not self.sf_paths:
-            raise RuntimeError(f"no SoundFonts found under {cfg.render.soundfont_dir}")
-        self.n_soundfonts = n_soundfonts
-        scan_cache_dir = Path(scan_cache_dir or cfg.data.scan_cache_dir)
-
-        midi_files = sorted(str(p) for ext in ("*.mid", "*.midi")
-                            for p in self.midi_dir.rglob(ext))
-        key = hashlib.md5(("|".join(midi_files)).encode()).hexdigest()[:12]
-        cache_f = scan_cache_dir / f"midi_tracks_{key}.json"
-        self.samples = None
-        if cache_f.exists():
-            try:
-                self.samples = json.load(open(cache_f))
-            except Exception:
-                self.samples = None
-        if self.samples is None:
-            from concurrent.futures import ProcessPoolExecutor
-            print(f"  scanning {len(midi_files)} MIDI files for eligible tracks...")
-            self.samples = []
-            with ProcessPoolExecutor(max_workers=16) as ex:
-                for path, tracks in zip(midi_files, ex.map(_scan_midi, midi_files, chunksize=16)):
-                    self.samples.extend({"midi": path, "track": t, "program": p}
-                                        for t, p in tracks)
-            try:
-                scan_cache_dir.mkdir(parents=True, exist_ok=True)
-                json.dump(self.samples, open(cache_f, "w"))
-            except OSError:
-                pass
+        sf_dir = Path(soundfont_dir or cfg.render.soundfont_dir)
+        self.samples = json.load(open(recipe))
+        names = sorted({r[3] for r in self.samples})
+        missing = [n for n in names if not (sf_dir / f"{n}.sf2").exists()]
+        if missing:
+            raise RuntimeError(f"recipe needs SoundFonts missing from {sf_dir}: {missing}")
+        self.sf_paths = {n: str(sf_dir / f"{n}.sf2") for n in names}
         self._pool = None
         self._pool_pid = None
-        print(f"OnTheFlyRenderedDataset: {len(self.samples)} tracks from {len(midi_files)} "
-              f"MIDI files, {len(self.sf_paths)} SoundFonts")
+        print(f"OnTheFlyRenderedDataset: {len(self.samples)} renderings from {recipe}, "
+              f"{len(names)} SoundFonts")
 
     def __len__(self):
         return len(self.samples)
 
-    def _synth(self):
+    def _synth(self, sf_name):
         # Built lazily so each dataloader worker owns its own synthesizer.
         import os
         if self._pool is None or self._pool_pid != os.getpid():
-            self._pool = render.SynthPool(self.sf_paths)
+            self._pool = render.SynthPool(self.sf_paths.values())
             self._pool_pid = os.getpid()
-        return self._pool
+        return self._pool.get(self.sf_paths[sf_name])
 
-    def _render(self, sample):
+    def render(self, idx):
+        """(pcm16, roll) of one recipe row, or None if it does not render."""
         import pretty_midi
+        md5, track, program, sf_name = self.samples[idx][:4]
         try:
-            inst = pretty_midi.PrettyMIDI(sample["midi"]).instruments[sample["track"]]
+            inst = pretty_midi.PrettyMIDI(str(self.midi_dir / md5[0] / f"{md5}.mid")).instruments[track]
+            out = render.render_track(inst, program, self._synth(sf_name))
         except Exception:
             return None
-        program, sf_path = render.draw_combo(sample["program"], self.sf_paths,
-                                             n_soundfonts=self.n_soundfonts)
-        notes = inst.notes
-        w0 = render.loudest_window_start(notes, max(n.end for n in notes))
-        r0 = max(0.0, w0 - render.PREROLL)
-        w1 = w0 + 2 * CLIP_SEC
-        shifted = [pretty_midi.Note(n.velocity, n.pitch, n.start - r0, n.end - r0)
-                   for n in notes if n.end > r0 and n.start < w1]
-        # Controllers in force at the render start (sustain, volume, expression...)
-        # are re-applied at time 0, then the ones inside the window follow.
-        last = {}
-        ccs = []
-        for cc in sorted(inst.control_changes, key=lambda c: c.time):
-            if cc.time <= r0:
-                last[cc.number] = cc.value
-            elif cc.time < w1:
-                ccs.append(pretty_midi.ControlChange(cc.number, cc.value, cc.time - r0))
-        ccs = [pretty_midi.ControlChange(k, v, 0.0) for k, v in last.items()] + ccs
-        try:
-            audio = self._synth().render(shifted, ccs, program, sf_path, w1 - r0)
-        except Exception:
+        if out is None:
             return None
-        audio = render.postprocess(audio[int(round((w0 - r0) * SR)):][:2 * CLIP_SAMPLES])
-        if audio is None:
-            return None
-        n_roll = int(round(2 * CLIP_SEC * LATENT_FPS))
-        roll_notes = [(n.start - w0, n.pitch, n.end - n.start) for n in notes]
-        return audio, lambda: midi_to_pianoroll_176(roll_notes, n_roll, 2 * CLIP_SEC)
+        audio, offset = out
+        pcm, _ = render.as_pcm16(audio)
+        return pcm, render.track_roll(inst, offset, len(audio))
 
     def __getitem__(self, idx):
         for _ in range(20):
-            out = self._render(self.samples[idx])
+            out = self.render(idx)
             if out is not None:
-                item = make_pair(out[0], out[1])
+                pcm, roll = out
+                item = make_pair(pcm.astype(np.float32) / 32768.0, lambda: roll)
                 if item is not None:
                     return item
             idx = random.randint(0, len(self.samples) - 1)
-        raise RuntimeError("20 consecutive renderings were unusable; check the SoundFonts")
+        raise RuntimeError("20 consecutive renderings were unusable; check MIDI and SoundFonts")
 
 
 def build_rendered_dataloader(stems_dir=None, batch_size=2, num_workers=4,

@@ -31,15 +31,13 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from musetimbre.config import get_config
-from musetimbre.pitch.bp_extract import LATENT_FPS
-from musetimbre.pitch.pianoroll import midi_to_pianoroll_176
 
 warnings.filterwarnings("ignore")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 logger = logging.getLogger("render")
 
-from musetimbre.render import (CLIP_DURATION, CROSS_INSTRUMENT_PROGRAMS, MIN_DURATION,
-                               MIN_NOTES, SR, get_gm_class)
+from musetimbre.render import (CROSS_INSTRUMENT_PROGRAMS, MIN_DURATION, MIN_NOTES, SR,
+                               get_gm_class, render_track, track_roll)
 
 
 def render_one_midi(job):
@@ -84,60 +82,14 @@ def render_one_midi(job):
                 continue
 
             try:
-                solo_midi = pretty_midi.PrettyMIDI()
-                solo_inst = pretty_midi.Instrument(program=render_prog)
-                solo_inst.notes = inst.notes
-                solo_inst.control_changes = inst.control_changes
-                solo_midi.instruments.append(solo_inst)
-
-                audio = solo_midi.fluidsynth(fs=SR, sf2_path=str(sf_path))
-                if np.abs(audio).max() < 0.01:
+                out = render_track(inst, render_prog, sf_path)
+                if out is None:
                     continue
-
-                # Trim to the active region (250 ms frames above 1% of the peak).
-                frame_size = SR // 4
-                n_frames = len(audio) // frame_size
-                frame_rms = np.array([
-                    np.sqrt(np.mean(audio[j * frame_size:(j + 1) * frame_size] ** 2))
-                    for j in range(n_frames)])
-                if n_frames == 0:
-                    continue
-                active = np.where(frame_rms > frame_rms.max() * 0.01)[0]
-                if len(active) < 4:
-                    continue
-                start_frame = max(0, active[0] - 2)
-                end_frame = min(n_frames, active[-1] + 2)
-                audio = audio[start_frame * frame_size:end_frame * frame_size]
-
-                if len(audio) < int(MIN_DURATION * SR):
-                    continue
-                if np.mean(np.abs(audio) < 0.005) > 0.3:
-                    continue
-
-                # Keep the loudest CLIP_DURATION window.
-                clip_samples = int(CLIP_DURATION * SR)
-                best_start = 0
-                if len(audio) > clip_samples:
-                    best_rms = 0.0
-                    for k in range(0, len(audio) - clip_samples, SR):
-                        rms = np.sqrt(np.mean(audio[k:k + clip_samples] ** 2))
-                        if rms > best_rms:
-                            best_rms, best_start = rms, k
-                    audio = audio[best_start:best_start + clip_samples]
-
-                rms = np.sqrt(np.mean(audio ** 2) + 1e-10)
-                if rms > 1e-8:
-                    audio = np.clip(audio * 10 ** ((-18 - 20 * np.log10(rms)) / 20), -1.0, 1.0)
-
+                audio, offset_sec = out
                 out_dir.mkdir(parents=True, exist_ok=True)
-                sf.write(str(out_wav), audio.astype(np.float32), SR, subtype="PCM_16")
-
-                # Ground-truth roll for exactly the window that was saved: audio time 0
-                # corresponds to MIDI time offset_sec.
-                offset_sec = (start_frame * frame_size + best_start) / SR
-                n_roll = max(1, int(round(len(audio) / SR * LATENT_FPS)))
-                roll_notes = [(n.start - offset_sec, n.pitch, n.end - n.start) for n in inst.notes]
-                roll = midi_to_pianoroll_176(roll_notes, n_roll, len(audio) / SR)
+                sf.write(str(out_wav), audio, SR, subtype="PCM_16")
+                # Ground-truth roll for exactly the window that was saved.
+                roll = track_roll(inst, offset_sec, len(audio))
                 np.save(out_dir / f"{sf_name}_roll.npy", roll.astype(np.float16))
 
                 meta_path = out_dir / "meta.json"
